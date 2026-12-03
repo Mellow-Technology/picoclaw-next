@@ -1,9 +1,9 @@
 import {
   IconBrain,
   IconCheck,
+  IconChevronDown,
   IconClockHour4,
   IconCode,
-  IconCoins,
   IconCopy,
   IconDownload,
   IconFileText,
@@ -21,7 +21,7 @@ import {
   IconVolume,
   IconWorld,
 } from "@tabler/icons-react"
-import { type ReactNode, memo, useRef, useState } from "react"
+import { type ReactNode, memo } from "react"
 import { useTranslation } from "react-i18next"
 import ReactMarkdown from "react-markdown"
 import rehypeHighlight from "rehype-highlight"
@@ -30,18 +30,13 @@ import rehypeSanitize from "rehype-sanitize"
 import remarkGfm from "remark-gfm"
 
 import { MarkdownCodeBlock } from "@/components/chat/message-code-block"
+import { TurnStats } from "@/components/chat/turn-stats"
 import { Button } from "@/components/ui/button"
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip"
-import {
-  estimateUsageCostUsd,
-  formatTokenCount,
-  formatUsageCostUsd,
-} from "@/features/chat/usage"
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible"
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard"
 import { formatMessageTime } from "@/hooks/use-pico-chat"
 import { cn } from "@/lib/utils"
@@ -57,6 +52,7 @@ interface AssistantMessageProps {
   attachments?: ChatAttachment[]
   kind?: AssistantMessageKind
   modelName?: string
+  isDefaultModel?: boolean
   onFork?: () => void
   onOpenFile?: (path: string) => void
   filePathAliases?: Record<string, string>
@@ -178,7 +174,7 @@ function getToolDisplay(
   const display = TOOL_DISPLAYS[toolName] ?? {
     label: toolName
       .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-      .replace(/[._-]+/g, " ")
+      .replace(/[._:-]+/g, " ")
       .replace(/\s+/g, " ")
       .trim(),
     icon: IconTool,
@@ -450,97 +446,126 @@ function WebFavicon({ src }: { src: string }) {
   )
 }
 
-function HoverPreview({
+function formatToolInput(value: string) {
+  if (!value.trim()) return "{}"
+  try {
+    return JSON.stringify(JSON.parse(value), null, 2)
+  } catch {
+    return value
+  }
+}
+
+function ReasoningItem({
   content,
-  className,
-  children,
-  href,
+  onOpenFile,
+  filePathAliases,
 }: {
   content: string
-  className: string
-  children: ReactNode
-  href?: string
+  onOpenFile?: (path: string) => void
+  filePathAliases?: Record<string, string>
 }) {
-  const spanRef = useRef<HTMLSpanElement>(null)
-  const linkRef = useRef<HTMLAnchorElement>(null)
-  const [open, setOpen] = useState(false)
-
-  const handleOpenChange = (next: boolean) => {
-    const trigger = spanRef.current ?? linkRef.current
-    setOpen(
-      next &&
-        !!trigger &&
-        (trigger.scrollWidth > trigger.clientWidth ||
-          trigger.scrollHeight > trigger.clientHeight),
-    )
-  }
-
-  const trigger = href ? (
-    <a
-      ref={linkRef}
-      href={href}
-      target="_blank"
-      rel="noreferrer noopener"
-      tabIndex={0}
-      className={className}
-    >
-      {children}
-    </a>
-  ) : (
-    <span ref={spanRef} tabIndex={0} className={className}>
-      {children}
-    </span>
-  )
+  const { t } = useTranslation()
 
   return (
-    <TooltipProvider delayDuration={120} skipDelayDuration={0}>
-      <Tooltip open={open} onOpenChange={handleOpenChange}>
-        <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-        <TooltipContent
-          side="top"
-          className="max-h-[min(60vh,24rem)] max-w-[min(32rem,calc(100vw-2rem))] overflow-y-auto break-words whitespace-pre-wrap dark:border dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-        >
-          {content}
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    <Collapsible className="group/reasoning min-w-0">
+      <CollapsibleTrigger className="hover:bg-muted/40 focus-visible:ring-ring flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] leading-5 focus-visible:ring-2 focus-visible:outline-none">
+        <IconChevronDown className="text-muted-foreground size-3.5 shrink-0 transition-transform group-data-[state=closed]/reasoning:-rotate-90" />
+        <IconBrain className="text-muted-foreground size-3.5 shrink-0" />
+        <span className="text-foreground/80 text-[13px] leading-5 font-medium">
+          {t("chat.reasoningLabel")}
+        </span>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="text-muted-foreground ml-5 max-h-96 overflow-auto border-l py-1 pl-3 text-[13px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap">
+          <FilePathText
+            text={content}
+            onOpenFile={onOpenFile}
+            filePathAliases={filePathAliases}
+          />
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   )
 }
 
-function compactReasoningPreview(value: string) {
-  return value
-    .replace(/\[([^\]]+)]\([^)]+\)/g, "$1")
-    .replace(/[*_#`~]+/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-}
+function ToolCallItem({
+  toolCall,
+  onOpenFile,
+  filePathAliases,
+}: {
+  toolCall: ChatToolCall
+  onOpenFile?: (path: string) => void
+  filePathAliases?: Record<string, string>
+}) {
+  const { t } = useTranslation()
+  const name = toolCall.function?.name?.trim() ?? ""
+  const argumentsText = toolCall.function?.arguments?.trim() ?? ""
+  const display = getToolDisplay(name, argumentsText)
+  const Icon = display.icon
+  const input = formatToolInput(toolCall.input ?? argumentsText)
+  const output = toolCall.output ?? ""
+  const triggerLabel = [display.label, display.detail].filter(Boolean).join(" ")
 
-function groupToolCalls(toolCalls: ChatToolCall[]) {
-  const groups = new Map<
-    string,
-    Array<{
-      id: string
-      name: string
-      display: ReturnType<typeof getToolDisplay>
-    }>
-  >()
-
-  toolCalls.forEach((toolCall, index) => {
-    const name = toolCall.function?.name?.trim() ?? ""
-    const arguments_ = toolCall.function?.arguments?.trim() ?? ""
-    if (!name && !arguments_) return
-
-    const display = getToolDisplay(name, arguments_)
-    const group = groups.get(display.label) ?? []
-    group.push({
-      id: toolCall.id ?? `${name}-${index}`,
-      name,
-      display,
-    })
-    groups.set(display.label, group)
-  })
-
-  return [...groups.entries()]
+  return (
+    <Collapsible className="group/tool min-w-0">
+      <CollapsibleTrigger
+        aria-label={triggerLabel}
+        className="hover:bg-muted/40 focus-visible:ring-ring flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left focus-visible:ring-2 focus-visible:outline-none"
+      >
+        <IconChevronDown className="text-muted-foreground size-3.5 shrink-0 transition-transform group-data-[state=closed]/tool:-rotate-90" />
+        {display.href && display.faviconUrl ? (
+          <WebFavicon src={display.faviconUrl} />
+        ) : (
+          <Icon className="text-muted-foreground size-3.5 shrink-0" />
+        )}
+        <span className="text-foreground/80 shrink-0 text-[13px] leading-5 font-medium">
+          {display.label}
+        </span>
+        {display.detail && (
+          <span
+            className={cn(
+              "text-muted-foreground min-w-0 flex-1 truncate text-xs",
+              name === "exec" && "font-mono",
+            )}
+          >
+            {display.detail}
+          </span>
+        )}
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="ml-5 min-w-0 space-y-3 border-l py-2 pl-3">
+          {toolCall.extraContent?.toolFeedbackExplanation && (
+            <div className="text-muted-foreground text-[13px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap">
+              <div className="text-foreground/70 mb-1 text-xs font-medium">
+                {t("chat.toolCallExplanationLabel")}
+              </div>
+              <FilePathText
+                text={toolCall.extraContent.toolFeedbackExplanation}
+                onOpenFile={onOpenFile}
+                filePathAliases={filePathAliases}
+              />
+            </div>
+          )}
+          <div className="min-w-0">
+            <div className="text-foreground/70 mb-1 text-xs font-medium">
+              {t("chat.toolInputLabel")}
+            </div>
+            <pre className="bg-muted/40 text-muted-foreground max-h-80 overflow-auto rounded-md border p-3 font-mono text-xs leading-5 [overflow-wrap:anywhere] whitespace-pre-wrap">
+              {input}
+            </pre>
+          </div>
+          <div className="min-w-0">
+            <div className="text-foreground/70 mb-1 text-xs font-medium">
+              {t("chat.toolOutputLabel")}
+            </div>
+            <pre className="bg-muted/40 text-muted-foreground max-h-80 overflow-auto rounded-md border p-3 font-mono text-xs leading-5 [overflow-wrap:anywhere] whitespace-pre-wrap">
+              {output || t("chat.toolOutputEmpty")}
+            </pre>
+          </div>
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  )
 }
 
 export const AssistantMessage = memo(function AssistantMessage({
@@ -548,6 +573,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   attachments = [],
   kind = "normal",
   modelName,
+  isDefaultModel = false,
   onFork,
   onOpenFile,
   filePathAliases,
@@ -574,33 +600,9 @@ export const AssistantMessage = memo(function AssistantMessage({
     ? t("chat.copiedLabel")
     : t("chat.copyMessage")
   const forkMessageLabel = t("chat.forkAtMessage")
-  const toolCallGroups = groupToolCalls(toolCalls)
-  const reasoningText = compactReasoningPreview(content)
-  const reasoningPreview =
-    reasoningText.length > 512
-      ? `${reasoningText.slice(0, 512).replace(/[\uD800-\uDBFF]$/, "")}…`
-      : reasoningText
-  const toolFeedbackContent = content.trim().replace(/^🔧\s*/, "")
-  const toolFeedbackSummary = content
-    .trim()
-    .replace(/```(?:json)?|`/gi, "")
-    .replace(/\s+/g, " ")
-    .replace(/^🔧\s*/, "")
-    .trim()
   const hasUsage =
     usage !== undefined &&
     (usage.total_tokens > 0 || usage.cost_usd !== undefined)
-  const usageInput = usage?.input_tokens
-  const usageOutput = usage?.output_tokens
-  const usageRequests = usage?.requests
-  const usageContextTokens = usage?.context_tokens
-  const usageCostUsd = usage
-    ? estimateUsageCostUsd(usage, modelName)
-    : undefined
-  const usageCostIsEstimated =
-    usage !== undefined &&
-    usage.cost_usd === undefined &&
-    usageCostUsd !== undefined
 
   return (
     <div
@@ -617,96 +619,18 @@ export const AssistantMessage = memo(function AssistantMessage({
           )}
         >
           {isToolCalls && hasToolCalls && (
-            <div className="space-y-0">
-              {toolCallGroups.map(([label, calls]) => {
-                const first = calls[0]
-                const { display, name } = first
-                const isWebFetch = name === "web_fetch"
-                const isGroup = calls.length > 1
-
-                return (
-                  <div key={label} className="min-w-0">
-                    {isGroup ? (
-                      <>
-                        <div className="flex min-w-0 items-center gap-2 py-0 text-[13px] leading-5">
-                          <display.icon className="text-muted-foreground size-3.5 shrink-0" />
-                          <span className="text-foreground/80 truncate font-medium">
-                            {label}
-                          </span>
-                        </div>
-                        {calls.map(({ id, name: callName, display: item }) =>
-                          item.detail ? (
-                            <div
-                              key={id}
-                              className="ml-5 flex min-w-0 items-center gap-2 py-0 text-xs leading-5"
-                            >
-                              {item.href && item.faviconUrl ? (
-                                <HoverPreview
-                                  content={item.detail}
-                                  className="text-muted-foreground hover:text-foreground flex min-w-0 items-center gap-1 truncate hover:underline"
-                                  href={item.href}
-                                >
-                                  <WebFavicon src={item.faviconUrl} />
-                                  <span className="truncate">
-                                    {item.detail}
-                                  </span>
-                                </HoverPreview>
-                              ) : (
-                                <HoverPreview
-                                  content={item.detail}
-                                  className={`text-muted-foreground min-w-0 flex-1 truncate ${callName === "exec" ? "font-mono" : ""}`}
-                                >
-                                  <FilePathText
-                                    text={item.detail}
-                                    onOpenFile={onOpenFile}
-                                    filePath={item.filePath}
-                                    filePathAliases={filePathAliases}
-                                  />
-                                </HoverPreview>
-                              )}
-                            </div>
-                          ) : null,
-                        )}
-                      </>
-                    ) : (
-                      <div className="flex min-w-0 items-center gap-2 overflow-hidden py-0 text-[13px] leading-5">
-                        {isWebFetch && display.href && display.faviconUrl ? (
-                          <WebFavicon src={display.faviconUrl} />
-                        ) : (
-                          <display.icon className="text-muted-foreground size-3.5 shrink-0" />
-                        )}
-                        <span
-                          className={`text-foreground/80 shrink-0 truncate font-medium ${display.detail ? "max-w-[45%]" : "max-w-full"}`}
-                        >
-                          {label}
-                        </span>
-                        {display.detail &&
-                          (display.href ? (
-                            <HoverPreview
-                              content={display.detail}
-                              className="text-muted-foreground hover:text-foreground min-w-0 flex-1 truncate text-xs hover:underline"
-                              href={display.href}
-                            >
-                              {display.detail}
-                            </HoverPreview>
-                          ) : (
-                            <HoverPreview
-                              content={display.detail}
-                              className={`text-muted-foreground min-w-0 flex-1 truncate text-xs ${name === "exec" ? "font-mono" : ""}`}
-                            >
-                              <FilePathText
-                                text={display.detail}
-                                onOpenFile={onOpenFile}
-                                filePath={display.filePath}
-                                filePathAliases={filePathAliases}
-                              />
-                            </HoverPreview>
-                          ))}
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
+            <div className="space-y-0.5">
+              {toolCalls.map((toolCall, index) => (
+                <ToolCallItem
+                  key={
+                    toolCall.id ??
+                    `${toolCall.function?.name ?? "tool"}-${index}`
+                  }
+                  toolCall={toolCall}
+                  onOpenFile={onOpenFile}
+                  filePathAliases={filePathAliases}
+                />
+              ))}
             </div>
           )}
           {!isThought && !isToolCalls && !isToolFeedback && hasText && (
@@ -740,40 +664,26 @@ export const AssistantMessage = memo(function AssistantMessage({
       )}
 
       {isThought && hasText && (
-        <div className="flex min-w-0 items-center gap-2 py-0 text-[13px] leading-5">
-          <IconBrain
-            aria-hidden="true"
-            className="text-muted-foreground size-3.5 shrink-0"
-          />
-          <HoverPreview
-            content={reasoningText}
-            className="text-muted-foreground min-w-0 flex-1 truncate whitespace-nowrap italic"
-          >
-            <FilePathText
-              text={reasoningPreview}
-              onOpenFile={onOpenFile}
-              filePathAliases={filePathAliases}
-            />
-          </HoverPreview>
-        </div>
+        <ReasoningItem
+          content={content}
+          onOpenFile={onOpenFile}
+          filePathAliases={filePathAliases}
+        />
       )}
 
       {isToolFeedback && hasText && (
-        <div className="flex min-w-0 items-center gap-2 py-0 text-[13px] leading-5">
+        <div className="text-muted-foreground flex min-w-0 items-center gap-2 py-1 text-[13px] leading-5">
           <IconTool
             aria-hidden="true"
             className="text-muted-foreground size-3.5 shrink-0"
           />
-          <HoverPreview
-            content={toolFeedbackContent}
-            className="text-muted-foreground min-w-0 flex-1 truncate whitespace-nowrap"
-          >
+          <span className="min-w-0 flex-1 truncate whitespace-nowrap">
             <FilePathText
-              text={toolFeedbackSummary}
+              text={content.trim().replace(/^🔧\s*/, "")}
               onOpenFile={onOpenFile}
               filePathAliases={filePathAliases}
             />
-          </HoverPreview>
+          </span>
         </div>
       )}
 
@@ -805,13 +715,13 @@ export const AssistantMessage = memo(function AssistantMessage({
               key={`${attachment.url}-${index}`}
               href={attachment.url}
               download={attachment.filename}
-              className="group/file border-border/60 bg-card flex w-fit max-w-sm min-w-[220px] items-center gap-3.5 rounded-xl border px-4 py-3 transition-all duration-300 hover:-translate-y-0.5 hover:border-violet-500/30 hover:shadow-sm dark:hover:border-violet-500/40"
+              className="group/file border-border/60 bg-card dark:hover:border-brand/40 flex w-fit max-w-sm min-w-[220px] items-center gap-3.5 rounded-xl border px-4 py-3 transition-all duration-300 hover:-translate-y-0.5 hover:border-violet-500/30 hover:shadow-sm"
             >
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-violet-400 ring-1 ring-violet-500/10 dark:bg-violet-500/10 dark:text-violet-400 dark:ring-violet-500/30">
+              <div className="dark:bg-brand/10 dark:text-brand dark:ring-brand/30 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-violet-400 ring-1 ring-violet-500/10">
                 <IconFileText className="h-5 w-5" />
               </div>
               <div className="flex min-w-0 flex-1 flex-col pr-1">
-                <span className="text-foreground/90 truncate text-[14px] leading-tight font-medium transition-colors group-hover/file:text-violet-600 dark:group-hover/file:text-violet-400">
+                <span className="text-foreground/90 truncate text-[14px] leading-tight font-medium transition-colors group-hover/file:text-violet-600 dark:group-hover/file:text-[#8fb39a]">
                   {attachment.filename || "Download file"}
                 </span>
                 <span className="text-muted-foreground/70 mt-1 text-[12px] font-medium">
@@ -819,7 +729,7 @@ export const AssistantMessage = memo(function AssistantMessage({
                     "FILE"}
                 </span>
               </div>
-              <div className="bg-muted/60 text-muted-foreground/50 dark:bg-muted/20 flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all duration-300 group-hover/file:bg-violet-400 group-hover/file:text-white group-hover/file:shadow-sm dark:group-hover/file:bg-violet-400">
+              <div className="bg-muted/60 text-muted-foreground/50 dark:bg-muted/20 dark:group-hover/file:bg-brand dark:group-hover/file:text-brand-foreground flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all duration-300 group-hover/file:bg-violet-400 group-hover/file:text-white group-hover/file:shadow-sm">
                 <IconDownload className="h-4 w-4 transition-transform duration-300 group-hover/file:-translate-y-[1px]" />
               </div>
             </a>
@@ -861,118 +771,14 @@ export const AssistantMessage = memo(function AssistantMessage({
                     <ForkArrowIcon className="size-3.5" />
                   </Button>
                 )}
+                {hasUsage && usage && (
+                  <TurnStats
+                    usage={usage}
+                    modelName={modelName}
+                    isDefaultModel={isDefaultModel}
+                  />
+                )}
               </>
-            )}
-            {hasUsage && usage && (
-              <TooltipProvider delayDuration={120} skipDelayDuration={0}>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span
-                      tabIndex={0}
-                      className="text-muted-foreground/70 flex cursor-default items-center gap-1 tabular-nums"
-                    >
-                      <IconCoins
-                        className="size-3.5 shrink-0"
-                        aria-hidden="true"
-                      />
-                      <span>
-                        {t("chat.usage.summary", {
-                          input: formatTokenCount(usageInput ?? 0),
-                          output: formatTokenCount(usageOutput ?? 0),
-                        })}
-                      </span>
-                      {usageCostUsd !== undefined && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {t(
-                              usageCostIsEstimated
-                                ? "chat.usage.estimatedCostValue"
-                                : "chat.usage.costValue",
-                              {
-                                cost: formatUsageCostUsd(usageCostUsd),
-                              },
-                            )}
-                          </span>
-                        </>
-                      )}
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" className="max-w-[260px]">
-                    <div className="grid grid-cols-[auto_auto] gap-x-5 gap-y-0.5">
-                      {usageInput !== undefined && (
-                        <>
-                          <span className="opacity-70">
-                            {t(
-                              usageRequests !== undefined && usageRequests > 1
-                                ? "chat.usage.inputTurnTotal"
-                                : "chat.usage.input",
-                            )}
-                          </span>
-                          <span className="text-right tabular-nums">
-                            {formatTokenCount(usageInput)}
-                          </span>
-                        </>
-                      )}
-                      {usageOutput !== undefined && (
-                        <>
-                          <span className="opacity-70">
-                            {t("chat.usage.output")}
-                          </span>
-                          <span className="text-right tabular-nums">
-                            {formatTokenCount(usageOutput)}
-                          </span>
-                        </>
-                      )}
-                      {usageRequests !== undefined && (
-                        <>
-                          <span className="opacity-70">
-                            {t("chat.usage.requests")}
-                          </span>
-                          <span className="text-right tabular-nums">
-                            {formatTokenCount(usageRequests)}
-                          </span>
-                        </>
-                      )}
-                      {usageContextTokens !== undefined && (
-                        <>
-                          <span className="opacity-70">
-                            {t("chat.usage.contextTokens")}
-                          </span>
-                          <span className="text-right tabular-nums">
-                            {formatTokenCount(usageContextTokens)}
-                          </span>
-                        </>
-                      )}
-                      <span className="opacity-70">
-                        {t("chat.usage.total")}
-                      </span>
-                      <span className="text-right tabular-nums">
-                        {formatTokenCount(usage.total_tokens)}
-                      </span>
-                      {usageCostUsd !== undefined && (
-                        <>
-                          <span className="opacity-70">
-                            {t(
-                              usageCostIsEstimated
-                                ? "chat.usage.estimatedCost"
-                                : "chat.usage.cost",
-                            )}
-                          </span>
-                          <span className="text-right tabular-nums">
-                            {formatUsageCostUsd(usageCostUsd)}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                    {usageCostIsEstimated && (
-                      <p className="mt-1.5 text-[11px] leading-4 opacity-70">
-                        {t("chat.usage.estimated")}
-                      </p>
-                    )}
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
             )}
           </div>
         )}

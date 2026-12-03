@@ -5,8 +5,9 @@ package agent
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/sipeed/picoclaw/pkg/logger"
@@ -90,12 +91,7 @@ func inferSkillNamesFromToolCall(ts *turnState, toolName string, toolArgs map[st
 		return nil
 	}
 
-	names := make([]string, 0, len(found))
-	for skillName := range found {
-		names = append(names, skillName)
-	}
-	sort.Strings(names)
-	return names
+	return slices.Sorted(maps.Keys(found))
 }
 
 // ExecuteTools executes the tool loop, handling BeforeTool/ApproveTool/AfterTool hooks,
@@ -179,17 +175,25 @@ toolLoop:
 			})
 		exec.allResponsesHandled = false
 		exec.finalContent = loopDetectionResponse
+		if batch.loopFailure {
+			exec.finalContent = loopFailureResponse
+		}
 		return ToolControlBreak
 	}
 	if loopDetectionStatus == loopStatusWarning {
-		warning := providers.Message{
-			Role: "system",
-			Content: fmt.Sprintf(
-				"[Loop Warning] Tool %q was called %d consecutive times with identical arguments. If you are stuck, try a different approach.",
+		warningText := fmt.Sprintf(
+			"[Loop Warning] Tool %q was called %d consecutive times with identical arguments. If you are stuck, try a different approach.",
+			loopDetectionTool,
+			loopDetectionCount,
+		)
+		if batch.loopFailure {
+			warningText = fmt.Sprintf(
+				"[Loop Warning] Tool %q failed %d times in a row. Read the errors and change strategy instead of retrying it.",
 				loopDetectionTool,
 				loopDetectionCount,
-			),
+			)
 		}
+		warning := providers.Message{Role: "system", Content: warningText}
 		// The warning is deliberately turn-local: it guides the next LLM call but
 		// is not persisted into session history after the loop has been resolved.
 		messages = append(messages, warning)
@@ -225,6 +229,7 @@ toolLoop:
 
 	// No pending steering: finalize or break depending on allResponsesHandled
 	if exec.allResponsesHandled {
+		ts.sealTurnUsage()
 		summaryMsg := providers.Message{
 			Role:        "assistant",
 			Content:     handledToolResponseSummary,
@@ -258,7 +263,7 @@ toolLoop:
 		ts.setPhase(TurnPhaseCompleted)
 		ts.setFinalContent("")
 		if al.channelManager != nil && ts.channel != "" {
-			al.channelManager.DismissToolFeedback(ctx, ts.channel, ts.chatID, ts.opts.InboundContext)
+			al.channelManager.DismissToolFeedback(ctx, ts.channel, ts.chatID, ts.opts.Dispatch.InboundContext)
 		}
 		logger.InfoCF("agent", "Tool output satisfied delivery; ending turn without follow-up LLM",
 			map[string]any{

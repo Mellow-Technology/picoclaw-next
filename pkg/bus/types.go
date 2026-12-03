@@ -89,6 +89,19 @@ type TokenUsage struct {
 	// size of the last call, which is the context currently in the window.
 	Requests      int `json:"requests,omitempty"`
 	ContextTokens int `json:"context_tokens,omitempty"`
+
+	// DurationMS is the total provider time of those calls, excluding tool
+	// execution, so clients can derive output tokens per second.
+	DurationMS int64 `json:"duration_ms,omitempty"`
+	// ElapsedMS is wall-clock time from turn start to final model/tool work.
+	ElapsedMS int64 `json:"elapsed_ms,omitempty"`
+	// ToolDurationMS is wall-clock time spent executing tools, counting each
+	// parallel batch once rather than summing overlapping calls.
+	ToolDurationMS int64 `json:"tool_duration_ms,omitempty"`
+	// ToolCalls is the number of tool calls executed during the turn.
+	ToolCalls int `json:"tool_calls,omitempty"`
+	// AverageTTFTMS is the average first-token latency of successful streams.
+	AverageTTFTMS int64 `json:"average_ttft_ms,omitempty"`
 }
 
 type OutboundMessage struct {

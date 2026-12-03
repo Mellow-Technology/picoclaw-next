@@ -26,8 +26,6 @@ import (
 	"github.com/sipeed/picoclaw/pkg/logger"
 	"github.com/sipeed/picoclaw/pkg/media"
 	"github.com/sipeed/picoclaw/pkg/providers"
-	"github.com/sipeed/picoclaw/pkg/routing"
-	"github.com/sipeed/picoclaw/pkg/session"
 	"github.com/sipeed/picoclaw/pkg/state"
 	"github.com/sipeed/picoclaw/pkg/tools"
 	"github.com/sipeed/picoclaw/pkg/utils"
@@ -53,6 +51,9 @@ type AgentLoop struct {
 	stopCh         chan struct{}
 	stopOnce       sync.Once
 	contextManager ContextManager
+	// usageAnchors keeps the last provider-reported prompt size per session so
+	// compaction can use real usage instead of re-estimating history.
+	usageAnchors   *usageAnchorStore
 	fallback       *providers.FallbackChain
 	channelManager interfaces.ChannelManager
 	mediaStore     media.MediaStore
@@ -67,7 +68,10 @@ type AgentLoop struct {
 	pendingSkills  sync.Map
 	voiceModes     sync.Map
 	pendingStops   sync.Map
-	mu             sync.RWMutex
+	// pendingExecApprovals maps approval tokens to the user waiting for an
+	// answer when exec cannot classify a command.
+	pendingExecApprovals sync.Map
+	mu                   sync.RWMutex
 
 	// workerSem limits concurrent turn processing workers.
 	workerSem chan struct{}
@@ -93,31 +97,19 @@ type AgentLoop struct {
 // processOptions configures how a message is processed
 type processOptions struct {
 	Dispatch                DispatchRequest // Normalized routed request boundary for this turn
-	SessionKey              string          // Session identifier for history/context
-	SessionAliases          []string        // Compatibility aliases for the session key
-	Channel                 string          // Target channel for tool execution
-	ChatID                  string          // Target chat ID for tool execution
-	MessageID               string          // Current inbound platform message ID
-	ReplyToMessageID        string          // Current inbound reply target message ID
-	SenderID                string          // Current sender ID for dynamic context
 	SenderDisplayName       string          // Current sender display name for dynamic context
-	UserMessage             string          // User message content (may include prefix)
 	ForcedSkills            []string        // Skills explicitly requested for this message
 	TurnProfile             config.EffectiveTurnProfile
-	SystemPromptOverride    string                 // Override the default system prompt (Used by SubTurns)
-	Media                   []string               // media:// refs from inbound message
-	InitialSteeringMessages []providers.Message    // Steering messages from refactor/agent
-	DefaultResponse         string                 // Response when LLM returns empty
-	EnableSummary           bool                   // Whether to trigger summarization
-	SendResponse            bool                   // Whether to send response via bus
-	AllowInterimPicoPublish bool                   // Whether pico tool-call interim text can be published when SendResponse is false
-	SuppressToolFeedback    bool                   // Whether to suppress inline tool feedback messages
-	NoHistory               bool                   // If true, don't load session history (for heartbeat)
-	SkipInitialSteeringPoll bool                   // If true, skip the steering poll at loop start (used by Continue)
-	JoinSubTurns            bool                   // Root turn waits for spawned children before answering (CLI)
-	InboundContext          *bus.InboundContext    // Normalized inbound facts for events/hooks
-	RouteResult             *routing.ResolvedRoute // Route decision snapshot for events/hooks
-	SessionScope            *session.SessionScope  // Session scope snapshot for events/hooks
+	SystemPromptOverride    string              // Override the default system prompt (Used by SubTurns)
+	InitialSteeringMessages []providers.Message // Steering messages from refactor/agent
+	DefaultResponse         string              // Response when LLM returns empty
+	EnableSummary           bool                // Whether to trigger summarization
+	SendResponse            bool                // Whether to send response via bus
+	AllowInterimPicoPublish bool                // Whether pico tool-call interim text can be published when SendResponse is false
+	SuppressToolFeedback    bool                // Whether to suppress inline tool feedback messages
+	NoHistory               bool                // If true, don't load session history (for heartbeat)
+	SkipInitialSteeringPoll bool                // If true, skip the steering poll at loop start (used by Continue)
+	JoinSubTurns            bool                // Root turn waits for spawned children before answering (CLI)
 }
 
 type continuationTarget struct {
@@ -132,17 +124,25 @@ const (
 	truncatedResponse          = "The model hit the token limit (`max_tokens`) and the response was truncated before any final text. Increase `max_tokens` in config.json or shorten the request, then try again."
 	toolLimitResponse          = "I've reached `max_tool_iterations` without a final response. Increase `max_tool_iterations` in config.json if this task needs more tool steps."
 	loopDetectionResponse      = "I stopped because the same tool call was repeated too many times without making progress. Try refining the request or adjusting `loop_detection` in config.json."
+	loopFailureResponse        = "I stopped because the same tool kept failing without progress. Try refining the request or adjusting `loop_detection` in config.json."
 	handledToolResponseSummary = "Requested output delivered via tool attachment."
 	sessionKeyAgentPrefix      = "agent:"
 	pendingTurnPrefix          = "pending-"
 	providerReloadGracePeriod  = 30 * time.Second
 	metadataKeyMessageKind     = "message_kind"
 	metadataKeyToolCalls       = "tool_calls"
+	metadataKeyToolCallID      = "tool_call_id"
 	metadataKeyOutboundKind    = "outbound_kind"
 	messageKindThought         = "thought"
 	messageKindToolFeedback    = "tool_feedback"
 	messageKindToolCalls       = "tool_calls"
+	messageKindToolResult      = "tool_result"
+	messageKindApproval        = "approval"
 	outboundKindFinal          = "final"
+	metadataKeyApprovalToken   = "approval_token"
+	metadataKeyApprovalCommand = "approval_command"
+	metadataKeyApprovalReason  = "approval_reason"
+	metadataKeyApprovalExpires = "approval_expires_at"
 	metadataKeyAccountID       = "account_id"
 	metadataKeyGuildID         = "guild_id"
 	metadataKeyTeamID          = "team_id"
@@ -217,6 +217,12 @@ func (al *AgentLoop) Run(ctx context.Context) error {
 		case msg, ok := <-al.bus.InboundChan():
 			if !ok {
 				return nil
+			}
+
+			// Approval replies must be consumed before steering and routing:
+			// the turn that asked is still blocked inside the approval hook.
+			if al.tryHandleExecApproval(ctx, msg) {
+				continue
 			}
 
 			// Resolve the session key for this message
@@ -352,7 +358,14 @@ func (al *AgentLoop) Run(ctx context.Context) error {
 						return
 					}
 					if continued != "" {
-						al.PublishResponseIfNeeded(ctx, target.Channel, target.ChatID, target.SessionKey, continued)
+						al.PublishResponseForInbound(
+							ctx,
+							&m.Context,
+							target.Channel,
+							target.ChatID,
+							target.SessionKey,
+							continued,
+						)
 					}
 					return
 				}
@@ -548,23 +561,53 @@ func (al *AgentLoop) ReloadProviderAndConfig(
 	al.mu.Unlock()
 	al.refreshRuntimeEventLogger(cfg)
 
-	oldMCPManager := al.mcp.reset()
+	// An interrupted reload must release the old MCP processes instead of
+	// leaving them attached to a runtime that is being torn down.
+	oldMCPManager := al.mcp.getManager()
 	al.closePlugins(false)
-	if oldMCPManager != nil {
-		if err := oldMCPManager.Close(); err != nil {
-			logger.WarnCF("agent", "Failed to close previous MCP manager during reload",
-				map[string]any{"error": err.Error()})
+	if err := ctx.Err(); err != nil {
+		al.mcp.reset()
+		if oldMCPManager != nil {
+			_ = oldMCPManager.CloseWithContext(ctx)
 		}
+		return err
 	}
+
 	if oldEvolution != nil {
 		if err := oldEvolution.Close(); err != nil {
 			logger.WarnCF("agent", "Failed to close previous evolution bridge during reload",
 				map[string]any{"error": err.Error()})
 		}
 	}
-	if err := al.ensureMCPInitialized(ctx); err != nil {
-		logger.WarnCF("agent", "MCP failed to reinitialize after reload",
-			map[string]any{"error": err.Error()})
+
+	// Reuse live MCP connections when the connection-relevant configuration did
+	// not change. Rebuilding tool registries is cheap; reconnecting ten servers
+	// on a small board is not.
+	mcpCfg, workspacePath, mcpReady := al.mcpInitializationConfig()
+	reuseMCP := false
+	if mcpReady {
+		signature := mcpConnectionSignature(cfg, mcpCfg, workspacePath)
+		reuseMCP = al.mcp.matchesSignature(signature)
+	}
+	if reuseMCP {
+		logger.InfoCF("agent", "Reusing existing MCP server connections after reload",
+			map[string]any{"servers": len(mcpCfg.Servers)})
+		if err := al.registerMCPTools(oldMCPManager, mcpCfg); err != nil {
+			logger.WarnCF("agent", "Failed to re-register MCP tools after reload",
+				map[string]any{"error": err.Error()})
+		}
+	} else {
+		al.mcp.reset()
+		if oldMCPManager != nil {
+			if err := oldMCPManager.CloseWithContext(ctx); err != nil {
+				logger.WarnCF("agent", "Failed to close previous MCP manager during reload",
+					map[string]any{"error": err.Error()})
+			}
+		}
+		if err := al.ensureMCPInitialized(ctx); err != nil {
+			logger.WarnCF("agent", "MCP failed to reinitialize after reload",
+				map[string]any{"error": err.Error()})
+		}
 	}
 	al.startPlugins()
 
@@ -611,9 +654,6 @@ var audioAnnotationRe = regexp.MustCompile(`\[(voice|audio)(?::[^\]]*)?\]`)
 // RecordLastChannel records the last active channel for this workspace.
 // This uses the atomic state save mechanism to prevent data loss on crash.
 
-// RecordLastChatID records the last active chat ID for this workspace.
-// This uses the atomic state save mechanism to prevent data loss on crash.
-
 // ProcessHeartbeat processes a heartbeat request without session history.
 // Each heartbeat is independent and doesn't accumulate context.
 
@@ -624,7 +664,6 @@ func (al *AgentLoop) runAgentLoop(
 	agent *AgentInstance,
 	opts processOptions,
 ) (string, error) {
-	opts = normalizeProcessOptions(opts)
 	var err error
 	opts, err = resolveTurnProfileOptions(al.GetConfig(), opts)
 	if err != nil {

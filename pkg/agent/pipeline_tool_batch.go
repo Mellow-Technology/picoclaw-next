@@ -82,17 +82,23 @@ type toolBatch struct {
 	feedback           *toolFeedbackBatch
 	toolMessages       int // tool messages appended so far; the last one carries the budget notice
 
-	loopStatus loopStatus
-	loopCount  int
-	loopTool   string
+	loopStatus  loopStatus
+	loopCount   int
+	loopTool    string
+	loopFailure bool // the loop is a tool failing, not an identical call repeated
 }
 
-func (b *toolBatch) recordLoopCall(toolName string, toolArgs map[string]any) bool {
-	status, count := b.ts.recordToolCall(toolName, toolArgs)
+func (b *toolBatch) recordLoopCall(toolName string, toolArgs map[string]any, result string, failed bool) bool {
+	status, count := b.ts.recordToolCall(toolName, toolArgs, result)
+	failure := false
+	if fStatus, fCount := b.ts.recordToolFailure(toolName, failed); fStatus > status {
+		status, count, failure = fStatus, fCount, true
+	}
 	if status > b.loopStatus {
 		b.loopStatus = status
 		b.loopCount = count
 		b.loopTool = toolName
+		b.loopFailure = failure
 	}
 	return status == loopStatusCritical
 }
@@ -131,6 +137,9 @@ func (b *toolBatch) skipRemainingForLoop(start int) {
 // appendToolMessage adds msg to the turn and, unless the turn is history-less,
 // to the session store. ingest also hands it to the context manager.
 func (b *toolBatch) appendToolMessage(msg providers.Message, ingest bool) {
+	if msg.Role == "tool" {
+		b.al.publishPicoToolResult(b.turnCtx, b.ts, msg.ToolCallID, msg.Content)
+	}
 	b.toolMessages++
 	if b.toolMessages == len(b.calls) {
 		msg.Content += b.budgetNotice() + b.runBudgetNotice()
@@ -265,6 +274,10 @@ func (b *toolBatch) prepare(i int) (*preparedCall, toolStep) {
 	if b.denyByProfile(pc) {
 		return pc, toolStepContinue
 	}
+	if refusal := ts.loopCapRefusal(pc.name); refusal != "" {
+		b.deny(pc, refusal)
+		return pc, toolStepContinue
+	}
 
 	logger.InfoCF("agent", fmt.Sprintf("Tool call: %s", pc.name),
 		map[string]any{
@@ -284,7 +297,7 @@ func (b *toolBatch) prepare(i int) (*preparedCall, toolStep) {
 	)
 	b.feedback.publish(b.turnCtx, i, tc, pc.name, pc.args, b.messages)
 
-	pc.asyncCallback = b.asyncCallback(pc.name)
+	pc.asyncCallback = b.asyncCallback(pc.name, pc.tc.ID)
 	pc.loopArgs = cloneStringAnyMap(pc.args)
 	pc.execCtx = tools.WithToolInboundContext(
 		b.turnCtx,
@@ -345,7 +358,7 @@ func (b *toolBatch) announceHookRespond(pc *preparedCall) {
 	b.feedback.publish(b.turnCtx, pc.index, pc.tc, pc.name, pc.args, b.messages)
 }
 
-func (b *toolBatch) asyncCallback(toolName string) tools.AsyncCallback {
+func (b *toolBatch) asyncCallback(toolName, toolCallID string) tools.AsyncCallback {
 	al, ts := b.al, b.ts
 	iteration := b.iteration
 	return func(_ context.Context, result *tools.ToolResult) {
@@ -361,6 +374,7 @@ func (b *toolBatch) asyncCallback(toolName string) tools.AsyncCallback {
 		}
 
 		content = al.cfg.FilterSensitiveData(content)
+		al.publishPicoToolResult(context.Background(), ts, toolCallID, content)
 
 		logger.InfoCF("agent", "Async tool completed, publishing result",
 			map[string]any{
@@ -396,7 +410,7 @@ func (b *toolBatch) asyncCallback(toolName string) tools.AsyncCallback {
 // calls, so it touches nothing but pc and the (thread-safe) tool registry.
 func (b *toolBatch) run(pc *preparedCall) {
 	start := time.Now()
-	pc.result = b.ts.agent.Tools.ExecuteWithContext(
+	pc.result = b.ts.agent.Tools.ExecuteAuthorizedWithContext(
 		pc.execCtx,
 		pc.name,
 		pc.args,
@@ -431,6 +445,8 @@ func (b *toolBatch) runOne(i int) toolStep {
 	}
 	if pc.kind == preparedRun {
 		b.run(pc)
+		b.ts.recordToolDuration(pc.duration)
+		b.ts.recordToolCalls(1)
 	}
 	return b.conclude([]*preparedCall{pc})
 }
@@ -456,6 +472,8 @@ func (b *toolBatch) runParallel(indexes []int, maxParallel int) toolStep {
 		for _, pc := range pcs {
 			if pc.kind == preparedRun {
 				b.run(pc)
+				b.ts.recordToolDuration(pc.duration)
+				b.ts.recordToolCalls(1)
 			}
 			if step := b.conclude([]*preparedCall{pc}); step != toolStepContinue {
 				return step
@@ -464,7 +482,10 @@ func (b *toolBatch) runParallel(indexes []int, maxParallel int) toolStep {
 		return toolStepContinue
 	}
 
+	start := time.Now()
 	tools.RunConcurrent(len(pcs), maxParallel, func(n int) { b.run(pcs[n]) })
+	b.ts.recordToolDuration(time.Since(start))
+	b.ts.recordToolCalls(len(pcs))
 	return b.conclude(pcs)
 }
 
@@ -715,7 +736,7 @@ func (b *toolBatch) finishRespond(pc *preparedCall) bool {
 	)
 
 	b.appendToolMessage(toolResultMsg, true)
-	return b.recordLoopCall(toolName, toolArgs)
+	return b.recordLoopCall(toolName, toolArgs, contentForLLM, hookResult.IsError)
 }
 
 // finishRun completes an executed call: AfterTool hook, media and user
@@ -851,7 +872,7 @@ func (b *toolBatch) finishRun(pc *preparedCall) (toolStep, bool) {
 		inferSkillNamesFromToolCall(ts, toolName, toolArgs),
 	)
 	b.appendToolMessage(toolResultMsg, true)
-	return toolStepContinue, b.recordLoopCall(pc.name, pc.loopArgs)
+	return toolStepContinue, b.recordLoopCall(pc.name, pc.loopArgs, contentForLLM, toolResult.IsError)
 }
 
 // planToolBatch splits the calls of one LLM response into execution segments.

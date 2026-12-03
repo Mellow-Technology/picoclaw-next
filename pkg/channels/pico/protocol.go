@@ -20,21 +20,40 @@ const (
 	TypeTypingStart     = "typing.start"
 	TypeTypingStop      = "typing.stop"
 	TypeSessionActivity = "session.activity"
-	TypeError           = "error"
-	TypePong            = "pong"
+	// TypeSessionCompaction is an ephemeral per-session UI state update. The
+	// payload carries PayloadKeyCompactionPhase as a channels.CompactionState
+	// value ("running", "completed", or "idle").
+	TypeSessionCompaction = "session.compaction"
+	TypeError             = "error"
+	TypePong              = "pong"
 
 	PayloadKeyContent     = "content"
 	PayloadKeyThought     = "thought"
 	PayloadKeyKind        = "kind"
 	PayloadKeyPlaceholder = "placeholder"
 	PayloadKeyToolCalls   = "tool_calls"
+	PayloadKeyToolCallID  = "tool_call_id"
 	PayloadKeyModelName   = "model_name"
 	PayloadKeyUsage       = "usage"
 	PayloadKeyEvent       = "event"
 	PayloadKeyFinal       = "final"
+	PayloadKeyApproval    = "approval"
+	// PayloadKeyStartedAt is the epoch-millisecond start time of an active
+	// typing/turn, replayed to clients that connect mid-turn.
+	PayloadKeyStartedAt = "started_at"
+	// PayloadKeyCompactionPhase is the channels.CompactionState value on
+	// TypeSessionCompaction.
+	PayloadKeyCompactionPhase = "phase"
 
-	MessageKindThought   = "thought"
-	MessageKindToolCalls = "tool_calls"
+	MessageKindThought    = "thought"
+	MessageKindToolCalls  = "tool_calls"
+	MessageKindToolResult = "tool_result"
+	MessageKindApproval   = "approval"
+
+	ApprovalKeyToken     = "token"
+	ApprovalKeyCommand   = "command"
+	ApprovalKeyReason    = "reason"
+	ApprovalKeyExpiresAt = "expires_at"
 )
 
 // PicoMessage is the wire format for all Pico Protocol messages.

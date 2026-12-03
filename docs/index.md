@@ -22,7 +22,7 @@ This is the documentation home for the community-maintained fork of PicoClaw. Se
 | [Guides](guides/) | Setup, configuration, providers, chat apps, sessions, builds, hardware |
 | [Reference](reference/) | CLI, tools, MCP, cron, gateway API, config versioning, rate limiting |
 | [Operations](operations/) | Troubleshooting and debugging |
-| [Security](security/) | Hardening, credentials, sensitive data, provider auth |
+| [Security](security/) | Hardening, subprocess isolation, credentials, sensitive data, provider auth |
 | [Architecture](architecture/) | Runtime internals: sessions, Seahorse memory, routing, events, hooks, steering, sub-turns |
 | [Channels](guides/chat-apps.md) | Per-platform chat setup guides (`channels/<name>/README.md`) |
 | [Tools](tools/) | Documentation for every tool family, with switches and parameters |
@@ -36,6 +36,7 @@ This is the documentation home for the community-maintained fork of PicoClaw. Se
 
 - [Configuration Guide](guides/configuration.md)
 - [Tools Configuration](reference/tools_configuration.md)
+- [Browser automation](tools/browser-automation.md)
 - [CLI Reference](reference/cli.md)
 - [Gateway HTTP API](reference/gateway-api.md)
 - [Scheduled Tasks and Cron Jobs](reference/cron.md)

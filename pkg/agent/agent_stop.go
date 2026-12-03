@@ -18,6 +18,10 @@ func (al *AgentLoop) tryHandleStopCommand(
 	if !ok || cmdName != "stop" {
 		return false
 	}
+	if !al.commandsEnabledForChannel(msg.Channel) {
+		al.publishActiveTurnCommandReply(ctx, msg, sessionKey, commandsDisabledReply)
+		return true
+	}
 
 	result, err := al.stopActiveTurnForSession(sessionKey)
 
@@ -45,7 +49,7 @@ func (al *AgentLoop) tryHandleStopCommand(
 		al.channelManager.InvokeTypingStop(msg.Channel, msg.ChatID)
 	}
 	al.resetMessageToolRound(sessionKey)
-	al.PublishResponseIfNeeded(ctx, msg.Channel, msg.ChatID, sessionKey, reply)
+	al.PublishResponseForInbound(ctx, &msg.Context, msg.Channel, msg.ChatID, sessionKey, reply)
 	return true
 }
 

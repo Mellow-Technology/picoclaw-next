@@ -55,6 +55,13 @@ type AgentInstance struct {
 	MCPServerAllowlist      map[string]struct{}
 	Candidates              []providers.FallbackCandidate
 	ImageCandidates         []providers.FallbackCandidate
+	// CompactionCandidates is the resolved auxiliary.compaction model; empty
+	// means summarization runs on the agent's own model.
+	CompactionCandidates []providers.FallbackCandidate
+
+	// Protection configures the legacy context manager's head/tail policy. It
+	// is resolved from agents.defaults at construction time.
+	Protection ContextProtection
 
 	// Router is non-nil when model routing is configured and the light model
 	// was successfully resolved. It scores each incoming message and decides
@@ -112,7 +119,7 @@ func NewAgentInstance(
 	workspace := resolveAgentWorkspace(agentCfg, defaults)
 	os.MkdirAll(workspace, 0o755)
 
-	definition := loadAgentDefinition(workspace)
+	definition := loadAgentDefinitionWithLimit(workspace, defaults.GetMaxBootstrapChars())
 
 	model := resolveAgentModel(agentCfg, defaults, definition)
 	fallbacks := resolveAgentFallbacks(agentCfg, defaults)
@@ -144,7 +151,6 @@ func NewAgentInstance(
 				cfg.Tools.ReadFile.GetMaxLines(), cfg.Tools.ReadFile.GetMaxLineLength(),
 				allowReadPaths,
 			)
-			readTool.SetMaxInlineResultChars(cfg.Tools.GetMaxInlineResultChars())
 			toolsRegistry.Register(readTool)
 		case config.ReadFileModeBytes:
 			toolsRegistry.Register(fstools.NewReadFileTool(
@@ -156,7 +162,6 @@ func NewAgentInstance(
 				cfg.Tools.ReadFile.GetMaxLines(), cfg.Tools.ReadFile.GetMaxLineLength(),
 				allowReadPaths,
 			)
-			readTool.SetMaxInlineResultChars(cfg.Tools.GetMaxInlineResultChars())
 			toolsRegistry.Register(readTool)
 		}
 	}
@@ -198,7 +203,13 @@ func NewAgentInstance(
 		toolsRegistry.Register(fstools.NewSearchFilesTool(workspace, readRestrict, allowReadPaths))
 	}
 	if cfg.Tools.IsToolEnabled("exec") {
-		execTool, err := tools.NewExecToolWithConfig(workspace, restrict, cfg, allowReadPaths)
+		// exec can write and delete paths, so it must not inherit the
+		// configured read-only allowlist. The internal media temp dir is the
+		// one intentional exception: attachment processing through exec needs
+		// access to files that live outside the workspace.
+		execAllowPaths := append([]*regexp.Regexp(nil), allowWritePaths...)
+		execAllowPaths = append(execAllowPaths, regexp.MustCompile(mediaTempDirPattern()))
+		execTool, err := tools.NewExecToolWithConfig(workspace, restrict, cfg, execAllowPaths)
 		if err != nil {
 			logger.ErrorCF("agent", "Failed to initialize exec tool; continuing without exec",
 				map[string]any{"error": err.Error()})
@@ -208,7 +219,12 @@ func NewAgentInstance(
 	}
 
 	sessionsDir := filepath.Join(workspace, "sessions")
-	sessions := initSessionStore(sessionsDir, cfg.Session.DurableWritesEnabled())
+	sessions, err := initSessionStore(sessionsDir, cfg.Session.DurableWritesEnabled())
+	if err != nil {
+		logger.ErrorCF("agent", "Failed to initialize session store",
+			map[string]any{"dir": sessionsDir, "error": err.Error()})
+		panic(fmt.Sprintf("agent: initialize session store in %s: %v", sessionsDir, err))
+	}
 
 	mcpDiscoveryActive := agentHasDiscoverableMCPServers(cfg, agentMCPServerAllowlist)
 	contextBuilder := NewContextBuilder(workspace).
@@ -218,6 +234,7 @@ func NewAgentInstance(
 		).
 		WithSplitOnMarker(cfg.Agents.Defaults.SplitOnMarker).
 		WithMemoryConfig(defaults.Memory).
+		WithBootstrapLimits(defaults.GetMaxBootstrapChars(), defaults.GetMaxBootstrapTotalChars()).
 		WithIsolation(
 			cfg.Isolation,
 			defaults.RestrictToWorkspace,
@@ -253,30 +270,19 @@ func NewAgentInstance(
 	budgetWarnAt := budgetWarnIteration(maxIter, defaults.MaxToolBudgetWarningRatio)
 	runBudget, runBudgetWarnAfter := runBudgetDurations(defaults.RunBudgetSeconds, defaults.RunBudgetWarningThreshold)
 
-	maxTokens := defaults.MaxTokens
-	if maxTokens == 0 {
-		maxTokens = 8192
+	// The primary model's entry may override max_tokens, temperature and
+	// context_window; anything it leaves unset falls back to agents.defaults.
+	var primaryCfg *config.ModelConfig
+	if mc, err := cfg.GetModelConfig(model); err == nil {
+		primaryCfg = mc
 	}
-
-	contextWindow := defaults.ContextWindow
-	if contextWindow == 0 {
-		// Default heuristic: 4x the output token limit.
-		// Most models have context windows well above their output limits
-		// (e.g., GPT-4o 128k ctx / 16k out, Claude 200k ctx / 8k out).
-		// 4x is a conservative lower bound that avoids premature
-		// summarization while remaining safe — the reactive
-		// forceCompression handles any overshoot.
-		contextWindow = maxTokens * 4
-	}
-
-	temperature := 0.7
-	if defaults.Temperature != nil {
-		temperature = *defaults.Temperature
-	}
+	maxTokens := resolveMaxTokens(defaults, primaryCfg)
+	contextWindow := resolveContextWindow(defaults, primaryCfg, maxTokens)
+	temperature := resolveTemperature(defaults, primaryCfg)
 
 	var thinkingLevelStr string
-	if mc, err := cfg.GetModelConfig(model); err == nil {
-		thinkingLevelStr = mc.ThinkingLevel
+	if primaryCfg != nil {
+		thinkingLevelStr = primaryCfg.ThinkingLevel
 	}
 	thinkingLevel := parseThinkingLevel(thinkingLevelStr)
 	thinkingLevelConfigured := isConfiguredThinkingLevel(thinkingLevelStr)
@@ -285,6 +291,8 @@ func NewAgentInstance(
 	if summarizeTokenPercent == 0 {
 		summarizeTokenPercent = 75
 	}
+
+	protection := resolveContextProtection(defaults, contextWindow, maxTokens)
 
 	// Resolve fallback candidates
 	candidates := resolveModelCandidates(cfg, defaults.Provider, model, fallbacks)
@@ -304,7 +312,7 @@ func NewAgentInstance(
 	imageCandidates := resolveModelCandidates(
 		cfg,
 		defaults.Provider,
-		defaults.ImageModel,
+		defaults.GetImageModel(),
 		defaults.ImageModelFallbacks,
 	)
 
@@ -320,7 +328,7 @@ func NewAgentInstance(
 		)
 		populateCandidateProvidersFromCandidates(cfg, workspace, candidates[1:], candidateProviders)
 	}
-	if strings.TrimSpace(defaults.ImageModel) != "" {
+	if strings.TrimSpace(defaults.GetImageModel()) != "" {
 		if len(candidates) > 0 {
 			inheritPrimaryProviderForCandidates(
 				cfg,
@@ -333,6 +341,11 @@ func NewAgentInstance(
 		}
 		populateCandidateProvidersFromCandidates(cfg, workspace, imageCandidates, candidateProviders)
 	}
+
+	compactionCandidates := resolveAuxiliaryCandidates(
+		cfg, defaults, "compaction", defaults.Auxiliary.Compaction, workspace,
+		candidates, provider, candidateProviders,
+	)
 
 	// Model routing setup: pre-resolve light model candidates at creation time
 	// to avoid repeated model_list lookups on every incoming message.
@@ -393,6 +406,7 @@ func NewAgentInstance(
 		ThinkingLevelConfigured: thinkingLevelConfigured,
 		ContextWindow:           contextWindow,
 		SummarizeTokenPercent:   summarizeTokenPercent,
+		Protection:              protection,
 		LoopDetection:           defaults.LoopDetection.Normalized(),
 		Provider:                provider,
 		Sessions:                sessions,
@@ -404,28 +418,11 @@ func NewAgentInstance(
 		MCPServerAllowlist:      agentMCPServerAllowlist,
 		Candidates:              candidates,
 		ImageCandidates:         imageCandidates,
+		CompactionCandidates:    compactionCandidates,
 		Router:                  router,
 		LightCandidates:         lightCandidates,
 		LightProvider:           lightProvider,
 		CandidateProviders:      candidateProviders,
-	}
-}
-
-// populateCandidateProvidersFromNames resolves each model name (alias or
-// "provider/model") and creates a dedicated LLMProvider for it. Raw references
-// reuse endpoint and credential settings from another model of the same provider.
-func populateCandidateProvidersFromNames(
-	cfg *config.Config,
-	workspace string,
-	names []string,
-	out map[string]providers.LLMProvider,
-) {
-	if cfg == nil || len(names) == 0 {
-		return
-	}
-	for _, name := range names {
-		candidates := resolveModelCandidates(cfg, cfg.Agents.Defaults.Provider, name, nil)
-		populateCandidateProvidersFromCandidates(cfg, workspace, candidates, out)
 	}
 }
 
@@ -818,30 +815,26 @@ func closeUnreferencedStatefulProviders(
 }
 
 // initSessionStore creates the session persistence backend.
-// It uses the JSONL store by default and auto-migrates legacy JSON sessions.
-// Falls back to SessionManager if the JSONL store cannot be initialized or
-// if migration fails (which indicates the store cannot write reliably).
-func initSessionStore(dir string, durableWrites bool) session.SessionStore {
+// It uses the JSONL store and auto-migrates legacy JSON sessions. There is no
+// fallback backend: if the store cannot be created or the migration fails,
+// history cannot be persisted safely, so the caller must abort startup instead
+// of running on a partial or legacy store.
+func initSessionStore(dir string, durableWrites bool) (session.SessionStore, error) {
 	store, err := memory.NewJSONLStore(dir, memory.WithDurableWrites(durableWrites))
 	if err != nil {
-		logger.WarnCF("agent", "Memory JSONL store init failed; falling back to json sessions",
-			map[string]any{"error": err.Error()})
-		return session.NewSessionManager(dir)
+		return nil, fmt.Errorf("create JSONL session store: %w", err)
 	}
 
-	if n, merr := memory.MigrateFromJSON(context.Background(), dir, store); merr != nil {
-		// Migration failure means the store could not write data.
-		// Fall back to SessionManager to avoid a split state where
-		// some sessions are in JSONL and others remain in JSON.
-		logger.WarnCF("agent", "Memory migration failed; falling back to json sessions",
-			map[string]any{"error": merr.Error()})
-		store.Close()
-		return session.NewSessionManager(dir)
-	} else if n > 0 {
+	n, err := memory.MigrateFromJSON(context.Background(), dir, store)
+	if err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("migrate legacy JSON sessions: %w", err)
+	}
+	if n > 0 {
 		logger.InfoCF("agent", "Memory migrated to JSONL", map[string]any{"sessions_migrated": n})
 	}
 
-	return session.NewJSONLBackend(store)
+	return session.NewJSONLBackend(store), nil
 }
 
 // budgetWarnIteration returns the iteration at which the budget checkpoint

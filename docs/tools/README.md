@@ -14,12 +14,15 @@ PicoClaw registers its tools dynamically at runtime. Each one can be enabled or 
 | Command execution | `exec` | [Exec tool](exec.md) |
 | Scheduling | `cron` | [Cron tool](cron.md), [Scheduled tasks and cron jobs](../reference/cron.md) |
 | Messaging | `message`, `reaction` | [Messaging tools](messaging.md) |
-| Media | `load_image`, `send_file`, `send_tts`, `image_generate` | [Media tools](media.md), [Image generation](image-generation.md) |
+| Media | `load_image`, `load_video`, `send_file`, `send_tts`, `image_generate` | [Media tools](media.md), [Image generation](image-generation.md) |
 | Subagents | `spawn`, `subagent`, `spawn_status`, `delegate` | [Subagent tools](subagents.md) |
 | Skills registry | `find_skills`, `install_skill` | [Skills tools](skills.md) |
 | MCP | `mcp_<server>_<tool>`, `tool_search_tool_bm25`, `tool_search_tool_regex` | [MCP tools](mcp.md) |
+| Browser automation (MCP) | `mcp_playwright_browser_*` (navigate, snapshot, click, type, screenshot, …) | [Browser automation](browser-automation.md) |
 | Hardware | `i2c`, `spi`, `serial` | [Hardware tools](hardware.md) |
 | Planning | `todo` | [Todo planning tool](todo.md) |
+| Memory | `memory` | [Memory tool](memory.md) |
+| Seahorse retrieval | `short_grep`, `short_expand` | [Seahorse memory](../architecture/seahorse-memory.md); registered automatically when Seahorse is the active context manager |
 
 ## Global settings
 
@@ -29,6 +32,8 @@ These apply to every tool and live in the same `tools` block:
 - **Result filtering** — [`filter_sensitive_data` and `filter_min_length`](../reference/tools_configuration.md#sensitive-data-filtering) redact exact configured secret values from tool results before they reach the model. This is defense in depth, not a DLP boundary; encoded or transformed output bypasses it.
 - **Large results** — [`max_inline_result_chars`](../reference/tools_configuration.md#large-tool-results) spills oversized tool output to a workspace artifact with a bounded inline preview.
 
+When a user message arrives while an agent is mid-turn, [steering](../architecture/steering.md) interrupts the tool loop after the current tool (or parallel segment) finishes. Any remaining tool calls in that turn are skipped and receive `"Skipped due to queued user message."` as their result, so the LLM context is complete before the user's message is injected.
+
 Tool visibility can be narrowed per agent and per request, on top of the global switches:
 
 - an `AGENT.md` frontmatter `tools:` list restricts which registered tools an agent can see;
@@ -37,3 +42,4 @@ Tool visibility can be narrowed per agent and per request, on top of the global 
 ## Deep dives
 
 - [Image Generation](image-generation.md): configure the `image_generate` tool with OpenAI, Gemini, or OpenRouter models.
+- [Browser automation](browser-automation.md): drive a real Chromium browser through Playwright MCP, including CDP and managed-browser setups.

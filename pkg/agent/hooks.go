@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"reflect"
 	"sort"
 	"sync"
@@ -804,15 +805,27 @@ func (hm *HookManager) callAfterTool(
 	)
 }
 
+// approvalTimeoutOverrider lets an approver that waits for a human choose its
+// own deadline instead of hooks.defaults.approval_timeout_ms.
+type approvalTimeoutOverrider interface {
+	ApprovalTimeout() time.Duration
+}
+
 func (hm *HookManager) callApproveTool(
 	parent context.Context,
 	name string,
 	approver ToolApprover,
 	req *ToolApprovalRequest,
 ) (ApprovalDecision, bool) {
+	timeout := hm.approvalTimeout
+	if o, ok := approver.(approvalTimeoutOverrider); ok {
+		if d := o.ApprovalTimeout(); d > 0 {
+			timeout = d
+		}
+	}
 	return runApprovalHook(
 		parent,
-		hm.approvalTimeout,
+		timeout,
 		name,
 		"approve_tool",
 		func(ctx context.Context) (ApprovalDecision, error) {
@@ -995,15 +1008,10 @@ func cloneLLMResponse(resp *providers.LLMResponse) *providers.LLMResponse {
 }
 
 func cloneStringAnyMap(src map[string]any) map[string]any {
-	if len(src) == 0 {
+	if src == nil {
 		return map[string]any{}
 	}
-
-	cloned := make(map[string]any, len(src))
-	for k, v := range src {
-		cloned[k] = v
-	}
-	return cloned
+	return maps.Clone(src)
 }
 
 func cloneToolResult(result *tools.ToolResult) *tools.ToolResult {

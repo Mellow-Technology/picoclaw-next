@@ -198,6 +198,17 @@ func newTurnExecution(
 	}
 }
 
+// turnTiming holds wall-clock metrics that belong to the whole turn rather
+// than any individual provider response.
+type turnTiming struct {
+	toolDuration time.Duration
+	toolCalls    int
+	ttftTotal    time.Duration
+	ttftSamples  int
+	elapsed      time.Duration
+	sealed       bool
+}
+
 // =============================================================================
 // turnState - the full state for a turn, constructed once per turn
 // =============================================================================
@@ -273,6 +284,7 @@ type turnState struct {
 	tokenBudget      *atomic.Int64        // Shared token budget counter
 	lastFinishReason string               // Last LLM finish_reason
 	turnUsage        *providers.UsageInfo // Aggregated usage across all LLM calls in the turn
+	timing           turnTiming
 
 	// Back-reference to the owning AgentLoop (set on every turn, used for hard abort cascade)
 	al *AgentLoop
@@ -281,6 +293,10 @@ type turnState struct {
 	loopDetectionHistory []uint64
 	loopDetectionNext    int
 	loopDetectionConfig  config.LoopDetectionConfig
+	loopFailureTool      string // tool of the current run of failed calls
+	loopFailureCount     int
+	loopWebSearches      int // web_search calls let through this turn
+	loopSubagents        int // spawn, subagent and delegate calls let through this turn
 
 	// Latest explanation shown in compact tool feedback (channels that cannot
 	// edit messages), used to avoid repeating it on every tool call.
@@ -399,24 +415,6 @@ func (al *AgentLoop) getAnyActiveTurnState() *turnState {
 		return true
 	})
 	return firstTS
-}
-
-func (al *AgentLoop) GetActiveTurn() *ActiveTurnInfo {
-	// For backward compatibility, return the first active turn found
-	// In the new architecture, there can be multiple concurrent turns
-	var firstTS *turnState
-	al.activeTurnStates.Range(func(key, value any) bool {
-		if ts, ok := value.(*turnState); ok {
-			firstTS = ts
-			return false
-		}
-		return true
-	})
-	if firstTS == nil {
-		return nil
-	}
-	info := firstTS.snapshot()
-	return &info
 }
 
 func (al *AgentLoop) GetActiveTurnBySession(sessionKey string) *ActiveTurnInfo {
@@ -723,17 +721,6 @@ func (ts *turnState) clearProviderCancel(_ context.CancelFunc) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	ts.providerCancel = nil
-}
-
-func (ts *turnState) requestGracefulInterrupt(hint string) bool {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	if ts.hardAbort {
-		return false
-	}
-	ts.gracefulInterrupt = true
-	ts.gracefulInterruptHint = hint
-	return true
 }
 
 // requestIterationLimitSummary arms the one tool-less terminal call used to
@@ -1109,6 +1096,51 @@ func (ts *turnState) AddUsage(model string, call *providers.UsageInfo) {
 	ts.turnUsage.ByModel = addModelCall(ts.turnUsage.ByModel, model, call)
 }
 
+func (ts *turnState) recordToolDuration(duration time.Duration) {
+	if ts == nil || duration <= 0 {
+		return
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.timing.toolDuration += duration
+}
+
+func (ts *turnState) recordToolCalls(n int) {
+	if ts == nil || n <= 0 {
+		return
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.timing.toolCalls += n
+}
+
+func (ts *turnState) recordTTFT(duration time.Duration) {
+	if ts == nil || duration <= 0 {
+		return
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.timing.ttftTotal += duration
+	ts.timing.ttftSamples++
+}
+
+// sealTurnUsage freezes elapsed time before usage is persisted or delivered.
+// Session saves and post-turn compaction must not inflate the displayed turn.
+func (ts *turnState) sealTurnUsage() {
+	if ts == nil {
+		return
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.timing.sealed {
+		return
+	}
+	if !ts.startedAt.IsZero() {
+		ts.timing.elapsed = max(0, time.Since(ts.startedAt))
+	}
+	ts.timing.sealed = true
+}
+
 // addCallUsage sums one provider call into an aggregate. Requests counts LLM
 // calls, so every call adds one.
 func addCallUsage(dst, call *providers.UsageInfo) {
@@ -1118,6 +1150,7 @@ func addCallUsage(dst, call *providers.UsageInfo) {
 	dst.CacheReadTokens += call.CacheReadTokens
 	dst.CacheCreationTokens += call.CacheCreationTokens
 	dst.CostUSD += call.CostUSD
+	dst.DurationMS += call.DurationMS
 	dst.Requests++
 }
 
@@ -1153,6 +1186,14 @@ func (ts *turnState) GetTurnUsage() *providers.UsageInfo {
 	}
 	usage := *ts.turnUsage
 	usage.ByModel = nil
+	usage.ToolDurationMS = ts.timing.toolDuration.Milliseconds()
+	usage.ToolCalls = ts.timing.toolCalls
+	if ts.timing.ttftSamples > 0 {
+		usage.AverageTTFTMS = (ts.timing.ttftTotal / time.Duration(ts.timing.ttftSamples)).Milliseconds()
+	}
+	if ts.timing.sealed {
+		usage.ElapsedMS = ts.timing.elapsed.Milliseconds()
+	}
 	if len(ts.turnUsage.ByModel) > 1 {
 		usage.ByModel = append([]providers.ModelUsage(nil), ts.turnUsage.ByModel...)
 	}
@@ -1174,11 +1215,6 @@ func withTurnState(ctx context.Context, ts *turnState) context.Context {
 func turnStateFromContext(ctx context.Context) *turnState {
 	ts, _ := ctx.Value(turnStateKey).(*turnState)
 	return ts
-}
-
-// TurnStateFromContext retrieves turnState from context (exported for tools)
-func TurnStateFromContext(ctx context.Context) *turnState {
-	return turnStateFromContext(ctx)
 }
 
 // repeatsToolFeedbackExplanation records explanation as the latest tool

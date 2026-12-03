@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -91,6 +92,7 @@ func NewAgentLoop(
 		evolution:         bridge,
 		steering:          newSteeringQueue(parseSteeringMode(cfg.Agents.Defaults.SteeringMode)),
 		workerSem:         make(chan struct{}, workerPoolSize),
+		usageAnchors:      newUsageAnchorStore(),
 		ownsRuntimeEvents: true,
 	}
 	for _, opt := range opts {
@@ -115,6 +117,18 @@ func NewAgentLoop(
 	al.providerFactory = providers.CreateProviderFromConfig
 	al.hooks = NewHookManager(al.runtimeEvents.Channel())
 	configureHookManagerFromConfig(al.hooks, cfg)
+	execApprovalHook := NamedHook(
+		"exec-unknown-command-approval",
+		&execUnknownCommandApprovalHook{agent: al},
+	)
+	// Run after operator-configured approval hooks: a plugin can still deny a
+	// command without prompting the user.
+	execApprovalHook.Priority = 100
+	if err := al.MountHook(execApprovalHook); err != nil {
+		logger.WarnCF("agent", "Failed to mount exec approval hook", map[string]any{
+			"error": err.Error(),
+		})
+	}
 	al.contextManager = al.resolveContextManager()
 
 	// Register shared tools to all agents (now that al is created)
@@ -200,7 +214,18 @@ func registerSharedTools(
 				ctx context.Context,
 				channel, chatID, content, replyToMessageID string,
 				mediaParts []bus.MediaPart,
-			) error {
+			) (err error) {
+				// A send from another session (cron, subagent) would otherwise be
+				// missing from the destination chat's own history.
+				defer func() {
+					if err == nil {
+						note := content
+						if n := len(mediaParts); n > 0 {
+							note = strings.TrimSpace(fmt.Sprintf("%s [%d attachment(s)]", content, n))
+						}
+						al.RecordDelivered(ctx, tools.ToolSessionKey(ctx), channel, chatID, note)
+					}
+				}()
 				outboundCtx := bus.NewOutboundContext(channel, chatID, replyToMessageID)
 				outboundAgentID, outboundSessionKey, outboundScope := outboundTurnMetadata(
 					tools.ToolAgentID(ctx),
@@ -299,6 +324,15 @@ func registerSharedTools(
 			agent.Tools.Register(loadImageTool)
 		}
 
+		if cfg.Tools.IsToolEnabled("load_video") {
+			agent.Tools.Register(fstools.NewLoadVideoTool(
+				cfg,
+				agent.Workspace,
+				cfg.Agents.Defaults.RestrictToWorkspace,
+				allowReadPaths,
+			))
+		}
+
 		// Skill discovery and installation tools
 		skills_enabled := cfg.Tools.IsToolEnabled("skills")
 		find_skills_enable := cfg.Tools.IsToolEnabled("find_skills")
@@ -307,11 +341,7 @@ func registerSharedTools(
 			registryMgr := skills.NewRegistryManagerFromToolsConfig(cfg.Tools.Skills)
 
 			if find_skills_enable {
-				searchCache := skills.NewSearchCache(
-					cfg.Tools.Skills.SearchCache.MaxSize,
-					time.Duration(cfg.Tools.Skills.SearchCache.TTLSeconds)*time.Second,
-				)
-				agent.Tools.Register(integrationtools.NewFindSkillsTool(registryMgr, searchCache))
+				agent.Tools.Register(integrationtools.NewFindSkillsTool(registryMgr))
 			}
 
 			if install_skills_enable {
@@ -324,16 +354,8 @@ func registerSharedTools(
 		spawnEnabled := cfg.Tools.IsToolEnabled("spawn")
 		spawnStatusEnabled := cfg.Tools.IsToolEnabled("spawn_status")
 		if (spawnEnabled || spawnStatusEnabled) && cfg.Tools.IsToolEnabled("subagent") {
-			subagentManager := tools.NewSubagentManager(provider, agent.Model, agent.Workspace)
+			subagentManager := tools.NewSubagentManager(agent.Model, agent.Workspace)
 			subagentManager.SetLLMOptions(agent.MaxTokens, agent.Temperature)
-
-			// Inject a media resolver so the legacy RunToolLoop fallback path can
-			// resolve media:// refs in the same way the main AgentLoop does.
-			// This keeps subagent vision support working even when the optimized
-			// sub-turn spawner path is unavailable.
-			subagentManager.SetMediaResolver(func(msgs []providers.Message) []providers.Message {
-				return resolveMediaRefsWithOptions(msgs, al.mediaStore, mediaResolveOptionsFor(cfg), 0)
-			})
 
 			// Set the spawner that links into AgentLoop's turnState
 			subagentManager.SetSpawner(func(
@@ -435,6 +457,11 @@ func registerSharedTools(
 				return registry.CanSpawnSubagent(currentAgentID, targetAgentID)
 			})
 			agent.Tools.Register(delegateTool)
+		}
+
+		// A2A tools exist only when remote agents are configured (a2a_agents).
+		for _, tool := range integrationtools.NewA2ATools(cfg.A2AAgents) {
+			agent.Tools.Register(tool)
 		}
 
 		warnOnUnknownAgentToolDeclarations(agentID, agent.Workspace, agent.Definition, agent.Tools)
